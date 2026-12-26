@@ -1,72 +1,60 @@
-name: Python placeholders in WindowsApps
+name: Python aliases in WindowsApps
 
-# Looks at the two placeholder files, removes them on this machine and looks again.
+# Runs the new script on this machine, then repeats the event that Windows logged at logon.
 on: push
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   check:
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 6
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-2025-vs2026]
-    env:
-      APPS: '%LOCALAPPDATA%\Microsoft\WindowsApps'
     steps:
-      - name: When were they created?
+      - uses: actions/checkout@v5
+        with:
+          ref: remove-python-aliases
+
+      - name: What Windows logged when the user signed in
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
-          $f = 'HH:mm:ss.f'
-          $apps = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
-          $rows = [System.Collections.Generic.List[object]]::new()
-          function Add-Row($time, $what) { if ($time) { $rows.Add([pscustomobject]@{ Time = ([datetime]$time).ToUniversalTime(); What = $what }) } }
-          Add-Row (Get-CimInstance Win32_OperatingSystem).LastBootUpTime 'machine started'
-          Add-Row (Get-Item $env:USERPROFILE -Force).CreationTime "profile of $env:USERNAME created"
-          Get-ChildItem $apps -Force -File | ForEach-Object { Add-Row $_.CreationTime "WindowsApps\$($_.Name) created ($($_.Length) bytes)" }
-          Get-ChildItem Cert:\LocalMachine\My | Where-Object FriendlyName -match 'IIS Express' | ForEach-Object { Add-Row $_.NotBefore 'post-gen: IIS Express certificate made' }
-          Get-ChildItem C:\msys64\home -Directory | ForEach-Object { Add-Row $_.CreationTime "post-gen: msys64\home\$($_.Name) created" }
-          Get-ChildItem "$env:LOCALAPPDATA\Microsoft\VisualStudio" -Directory | ForEach-Object { Add-Row $_.CreationTime "post-gen: VisualStudio\$($_.Name) created" ; Add-Row $_.LastWriteTime "post-gen: VisualStudio\$($_.Name) last changed" }
-          Get-WinEvent -LogName 'Windows PowerShell' -ErrorAction Ignore | Where-Object { $_.TimeCreated -gt (Get-CimInstance Win32_OperatingSystem).LastBootUpTime -and $_.Id -in 400, 403 } | ForEach-Object {
-            $kind = if ($_.Message -match 'post-generation') { 'post-generation script' } else { 'other command' }
-            Add-Row $_.TimeCreated "PowerShell $(if ($_.Id -eq 400) { 'starts' } else { 'ends' }): $kind"
-          }
-          Get-WinEvent -LogName 'Microsoft-Windows-AppXDeploymentServer/Operational' -ErrorAction Ignore | Where-Object { $_.Message -match 'DesktopAppInstaller' } | ForEach-Object {
-            Add-Row $_.TimeCreated ("AppX event $($_.Id): " + ($_.Message -replace '\s+', ' ' -replace 'S-1-5-21[-\d]+', '(user)').Substring(0, [math]::Min(150, ($_.Message -replace '\s+', ' ' -replace 'S-1-5-21[-\d]+', '(user)').Length)))
-          }
-          Add-Row (Get-Date) 'this step'
-          $rows | Sort-Object Time | ForEach-Object { '{0}  {1}' -f $_.Time.ToString($f), $_.What }
-          ''
-          Get-ChildItem C:\post-generation | ForEach-Object { "C:\post-generation\$($_.Name)" }
-          "`nApp Installer:"; Get-AppxPackage Microsoft.DesktopAppInstaller | Select-Object Version, Status | Format-List | Out-String -Stream | Where-Object { $_ }
-          'Python on PATH:'; where.exe python python3
+          $log = 'Microsoft-Windows-AppXDeploymentServer/Operational'
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          $all = Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 821; StartTime = $boot }
+          "Registrations at this logon: $($all.Count)"
+          $all | Sort-Object TimeCreated | ForEach-Object { '{0:HH:mm:ss.fff}  {1}' -f $_.TimeCreated.ToUniversalTime(), $_.Properties[0].Value }
+          $name = (Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq 'Microsoft.DesktopAppInstaller').PackageName
+          $own = Get-WinEvent -LogName $log -FilterXPath "*[System[EventID=821] and EventData[Data=`"$name`"]]" | Where-Object TimeCreated -gt $boot
+          "`nThe filter of the task finds $(@($own).Count) of them:"
+          @($own)[0].ToXml() -replace 'S-1-5-21[-\d]+', '(user)' -replace '<Computer>.*?</Computer>'
+          Get-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python*.exe" | ForEach-Object { '{0:HH:mm:ss.fff}  {1} created' -f $_.CreationTimeUtc, $_.Name }
 
-      - name: Remove python3.exe with PowerShell 7
-        shell: pwsh
-        run: |
-          Remove-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python3.exe" -Force -ErrorAction Ignore
-          (cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' '
-
-      - name: Remove python.exe with Windows PowerShell
+      - name: Run the new script
         shell: powershell
         run: |
-          Remove-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python.exe" -Force -ErrorAction Ignore
-          (cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' '
+          New-Item C:\image\tests -ItemType Directory -Force | Out-Null
+          Copy-Item images\windows\scripts\tests\* C:\image\tests -Force
+          Copy-Item images\windows\toolsets\toolset-2025.json C:\image\toolset.json -Force
+          Import-Module .\images\windows\scripts\helpers\ImageHelpers.psm1 -DisableNameChecking
+          Import-Module .\images\windows\scripts\tests\Helpers.psm1 -DisableNameChecking
+          $env:IMAGE_FOLDER = 'C:\image'
+          .\images\windows\scripts\build\Configure-AppExecutionAliases.ps1
+          Get-ScheduledTask -TaskPath '\RunnerImages\' | Select-Object TaskName, State | Format-Table | Out-String -Stream | Where-Object { $_ }
 
-      - name: What still works, and do they come back?
+      - name: Repeat the event of the logon
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
-          "python:  $(python --version)"
-          "python3: $(python3 --version)"
-          "py:      $(py --version)"
+          $apps = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+          function Show { (cmd /c dir /b $apps | Where-Object { $_ -like '*.exe' }) -join ' ' }
+          "Before: $(Show)"
+          $event = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Id = 821 } | Where-Object Message -match 'DesktopAppInstaller' | Select-Object -First 1
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          New-WinEvent -ProviderName $event.ProviderName -Id 821 -Version $event.Version -Payload $event.Properties.Value
+          while ($clock.Elapsed.TotalSeconds -lt 20 -and (cmd /c dir /b $apps) -match '^python') { Start-Sleep -Milliseconds 20 }
+          "After $([int]$clock.ElapsedMilliseconds) ms: $(Show)"
+          Start-Sleep 2
+          Get-ScheduledTaskInfo -TaskPath '\RunnerImages\' -TaskName 'Remove Python aliases' | Select-Object LastRunTime, LastTaskResult | Format-List | Out-String -Stream | Where-Object { $_ }
+          "python:  $(python --version), $((Get-Command python).Source)"
+          "python3: $(python3 --version), $((Get-Command python3).Source)"
           "winget:  $(winget --version)"
-          'Python on PATH:'; where.exe python python3
-          Start-Sleep 60
-          'After a minute: ' + ((cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' ')
-          Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
-          'After registering App Installer again: ' + ((cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' ')
           exit 0
