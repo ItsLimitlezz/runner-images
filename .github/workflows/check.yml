@@ -1,0 +1,72 @@
+name: Python placeholders in WindowsApps
+
+# Looks at the two placeholder files, removes them on this machine and looks again.
+on: push
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2025-vs2026]
+    env:
+      APPS: '%LOCALAPPDATA%\Microsoft\WindowsApps'
+    steps:
+      - name: When were they created?
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $f = 'HH:mm:ss.f'
+          $apps = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+          $rows = [System.Collections.Generic.List[object]]::new()
+          function Add-Row($time, $what) { if ($time) { $rows.Add([pscustomobject]@{ Time = ([datetime]$time).ToUniversalTime(); What = $what }) } }
+          Add-Row (Get-CimInstance Win32_OperatingSystem).LastBootUpTime 'machine started'
+          Add-Row (Get-Item $env:USERPROFILE -Force).CreationTime "profile of $env:USERNAME created"
+          Get-ChildItem $apps -Force -File | ForEach-Object { Add-Row $_.CreationTime "WindowsApps\$($_.Name) created ($($_.Length) bytes)" }
+          Get-ChildItem Cert:\LocalMachine\My | Where-Object FriendlyName -match 'IIS Express' | ForEach-Object { Add-Row $_.NotBefore 'post-gen: IIS Express certificate made' }
+          Get-ChildItem C:\msys64\home -Directory | ForEach-Object { Add-Row $_.CreationTime "post-gen: msys64\home\$($_.Name) created" }
+          Get-ChildItem "$env:LOCALAPPDATA\Microsoft\VisualStudio" -Directory | ForEach-Object { Add-Row $_.CreationTime "post-gen: VisualStudio\$($_.Name) created" ; Add-Row $_.LastWriteTime "post-gen: VisualStudio\$($_.Name) last changed" }
+          Get-WinEvent -LogName 'Windows PowerShell' -ErrorAction Ignore | Where-Object { $_.TimeCreated -gt (Get-CimInstance Win32_OperatingSystem).LastBootUpTime -and $_.Id -in 400, 403 } | ForEach-Object {
+            $kind = if ($_.Message -match 'post-generation') { 'post-generation script' } else { 'other command' }
+            Add-Row $_.TimeCreated "PowerShell $(if ($_.Id -eq 400) { 'starts' } else { 'ends' }): $kind"
+          }
+          Get-WinEvent -LogName 'Microsoft-Windows-AppXDeploymentServer/Operational' -ErrorAction Ignore | Where-Object { $_.Message -match 'DesktopAppInstaller' } | ForEach-Object {
+            Add-Row $_.TimeCreated ("AppX event $($_.Id): " + ($_.Message -replace '\s+', ' ' -replace 'S-1-5-21[-\d]+', '(user)').Substring(0, [math]::Min(150, ($_.Message -replace '\s+', ' ' -replace 'S-1-5-21[-\d]+', '(user)').Length)))
+          }
+          Add-Row (Get-Date) 'this step'
+          $rows | Sort-Object Time | ForEach-Object { '{0}  {1}' -f $_.Time.ToString($f), $_.What }
+          ''
+          Get-ChildItem C:\post-generation | ForEach-Object { "C:\post-generation\$($_.Name)" }
+          "`nApp Installer:"; Get-AppxPackage Microsoft.DesktopAppInstaller | Select-Object Version, Status | Format-List | Out-String -Stream | Where-Object { $_ }
+          'Python on PATH:'; where.exe python python3
+
+      - name: Remove python3.exe with PowerShell 7
+        shell: pwsh
+        run: |
+          Remove-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python3.exe" -Force -ErrorAction Ignore
+          (cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' '
+
+      - name: Remove python.exe with Windows PowerShell
+        shell: powershell
+        run: |
+          Remove-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python.exe" -Force -ErrorAction Ignore
+          (cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' '
+
+      - name: What still works, and do they come back?
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          "python:  $(python --version)"
+          "python3: $(python3 --version)"
+          "py:      $(py --version)"
+          "winget:  $(winget --version)"
+          'Python on PATH:'; where.exe python python3
+          Start-Sleep 60
+          'After a minute: ' + ((cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' ')
+          Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
+          'After registering App Installer again: ' + ((cmd /c dir /b "$env:LOCALAPPDATA\Microsoft\WindowsApps") -join ' ')
+          exit 0
