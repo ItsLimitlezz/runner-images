@@ -24,7 +24,7 @@ jobs:
           "Registrations at this logon: $($all.Count)"
           $all | Sort-Object TimeCreated | ForEach-Object { '{0:HH:mm:ss.fff}  {1}' -f $_.TimeCreated.ToUniversalTime(), $_.Properties[0].Value }
           $name = (Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq 'Microsoft.DesktopAppInstaller').PackageName
-          $own = Get-WinEvent -LogName $log -FilterXPath "*[System[EventID=821] and EventData[Data=`"$name`"]]" | Where-Object TimeCreated -gt $boot
+          $own = Get-WinEvent -LogName $log -FilterXPath "*[System[EventID=821] and EventData[Data[@Name=`"MainPackageFullName`"]=`"$name`"]]" | Where-Object TimeCreated -gt $boot
           "`nThe filter of the task finds $(@($own).Count) of them:"
           @($own)[0].ToXml() -replace 'S-1-5-21[-\d]+', '(user)' -replace '<Computer>.*?</Computer>'
           Get-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\python*.exe" | ForEach-Object { '{0:HH:mm:ss.fff}  {1} created' -f $_.CreationTimeUtc, $_.Name }
@@ -40,6 +40,7 @@ jobs:
           $env:IMAGE_FOLDER = 'C:\image'
           .\images\windows\scripts\build\Configure-AppExecutionAliases.ps1
           Get-ScheduledTask -TaskPath '\RunnerImages\' | Select-Object TaskName, State | Format-Table | Out-String -Stream | Where-Object { $_ }
+          (Get-ScheduledTask -TaskPath '\RunnerImages\').Triggers.Subscription
 
       - name: Repeat the event of the logon
         shell: pwsh
